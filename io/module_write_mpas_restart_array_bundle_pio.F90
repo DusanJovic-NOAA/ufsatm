@@ -57,7 +57,10 @@ contains
 
       type(ESMF_Info) :: bundle_info
 
-      integer(ESMF_KIND_I4), dimension(:), pointer       :: array_cellid, array_vertexid, array_edgeid, array_index
+      integer, dimension(:), pointer                     :: array_index
+      integer, dimension(:), allocatable, target         :: global_ids
+      type(ESMF_DistGrid)                                :: array_distgrid
+      integer                                            :: n_ids
 
       integer(ESMF_KIND_I4), dimension(:), pointer       :: array_i4_1d
       integer(ESMF_KIND_I4), dimension(:,:), pointer     :: array_i4_2d
@@ -73,7 +76,6 @@ contains
 
       integer :: arrayCount
 
-      type(ESMF_Array)                     :: array_indexToCellID, array_indexToVertexID, array_indexToEdgeID
       type(ESMF_TypeKind_Flag)             :: typekind
       type(ESMF_Array)                     :: array
       character(len=ESMF_MAXSTR)           :: arrName
@@ -158,8 +160,10 @@ contains
       integer               :: stride
       integer               :: optBase
       integer               :: numAggregator
+      integer               :: iotype
       integer               :: file_io_type
       logical               :: added_time_dim
+      logical               :: dim_needed
       logical               :: isDecomposed
       logical               :: isPresent
       character(len=64), allocatable :: var_att_names(:)
@@ -213,7 +217,7 @@ contains
                     nproc,                & ! Number of iotasks (ntasks/stride)`
                     numAggregator,        & ! number of aggregators to use
                     stride,               & ! stride
-      ! PIO_REARR_SUBSET,     & ! do not use any form of rearrangement
+                  ! PIO_REARR_SUBSET,     & ! do not use any form of rearrangement
                     PIO_REARR_BOX,        & ! do not use any form of rearrangement
                     pioIoSystem(1),       & ! iosystem
                     base=optBase)           ! base (optional argument)
@@ -238,14 +242,6 @@ contains
       ! Gather information about variables
       call ESMF_InfoGetAlloc(bundle_info, key='/NetCDF/FV3/variable_names', values=variable_names, itemCount=var_count, rc=rc); ESMF_ERR(rc)
 
-      call ESMF_ArrayBundleGet(wrtfb, arrayName='indexToCellID', array=array_indexToCellID, rc=rc); ESMF_ERR_RETURN(rc)
-      call ESMF_ArrayGet(array_indexToCellID, localDe=0, farrayPtr=array_cellid, rc=rc); ESMF_ERR_RETURN(rc)
-
-      call ESMF_ArrayBundleGet(wrtfb, arrayName='indexToVertexID', array=array_indexToVertexID, rc=rc); ESMF_ERR_RETURN(rc)
-      call ESMF_ArrayGet(array_indexToVertexID, localDe=0, farrayPtr=array_vertexid, rc=rc); ESMF_ERR_RETURN(rc)
-
-      call ESMF_ArrayBundleGet(wrtfb, arrayName='indexToEdgeID', array=array_indexToEdgeID, rc=rc); ESMF_ERR_RETURN(rc)
-      call ESMF_ArrayGet(array_indexToEdgeID, localDe=0, farrayPtr=array_edgeid, rc=rc); ESMF_ERR_RETURN(rc)
 
       ! Gather information about variables
       allocate(var_info_arr(var_count))
@@ -266,7 +262,17 @@ contains
             call ESMF_ArrayBundleGet(wrtfb, arrName, array=array, arrayCount=arrayCount, isPresent=isPresent, rc=rc); ESMF_ERR(rc)
             ASSERT (isPresent)
             ASSERT (arrayCount == 1)
-            call ESMF_ArrayGet(array, rank=rank, typekind=typekind, rc=rc); ESMF_ERR_RETURN(rc)
+            call ESMF_ArrayGet(array, rank=rank, typekind=typekind, distgrid=array_distgrid, rc=rc); ESMF_ERR_RETURN(rc)
+
+            ! global ids of the local elements of the distributed dimension
+            call ESMF_DistGridGet(array_distgrid, localDe=0, elementCount=n_ids, rc=rc); ESMF_ERR_RETURN(rc)
+            if (allocated(global_ids)) deallocate(global_ids)
+            allocate(global_ids(n_ids))
+            if (n_ids > 0) then
+               call ESMF_DistGridGet(array_distgrid, localDe=0, seqIndexList=global_ids, rc=rc); ESMF_ERR_RETURN(rc)
+            end if
+
+            array_index => global_ids
 
             rank_esmf = rank
 
@@ -307,17 +313,6 @@ contains
 
             if (rank_esmf == 1) then
 
-               if (var_info_arr(i) % dimNames(1) == 'nCells') then
-                  array_index => array_cellid
-               else if (var_info_arr(i) % dimNames(1) == 'nVertices') then
-                  array_index => array_vertexid
-               else if (var_info_arr(i) % dimNames(1) == 'nEdges') then
-                  array_index => array_edgeid
-               else
-                  if (mype == 0) write(0,*)'1) Unsupported array_index ', var_info_arr(i) % dimNames(1)
-                  call ESMF_Finalize(endflag=ESMF_END_ABORT)
-               end if
-
                if (typekind == ESMF_TYPEKIND_R4) then
 
                   call ESMF_ArrayGet(array, localDe=0, farrayPtr=array_r4_1d, rc=rc); ESMF_ERR_RETURN(rc)
@@ -343,16 +338,6 @@ contains
 
             else if (rank_esmf == 2) then
 
-               if (var_info_arr(i) % dimNames(2) == 'nCells') then
-                  array_index => array_cellid
-               else if (var_info_arr(i) % dimNames(2) == 'nVertices') then
-                  array_index => array_vertexid
-               else if (var_info_arr(i) % dimNames(2) == 'nEdges') then
-                  array_index => array_edgeid
-               else
-                  if (mype == 0) write(0,*)'1) Unsupported array_index ', var_info_arr(i) % dimNames(2)
-                  call ESMF_Finalize(endflag=ESMF_END_ABORT)
-               end if
 
                if (typekind == ESMF_TYPEKIND_R4) then
 
@@ -381,17 +366,6 @@ contains
                end if
 
             else if (rank_esmf == 3) then
-
-               if (var_info_arr(i) % dimNames(3) == 'nCells') then
-                  array_index => array_cellid
-               else if (var_info_arr(i) % dimNames(3) == 'nVertices') then
-                  array_index => array_vertexid
-               else if (var_info_arr(i) % dimNames(3) == 'nEdges') then
-                  array_index => array_edgeid
-               else
-                  if (mype == 0) write(0,*)'1) Unsupported array_index ', var_info_arr(i) % dimNames(3)
-                  call ESMF_Finalize(endflag=ESMF_END_ABORT)
-               end if
 
                if (typekind == ESMF_TYPEKIND_R4) then
 
@@ -510,9 +484,6 @@ contains
 
       ! Define variables
       do i = 1, var_count
-         if (ESMF_InfoIsPresent(bundle_info, key='/NetCDF/FV3/variables/'//trim(variable_names(i))//':'//'do_not_write')) then
-            cycle
-         end if
          do n = 1, var_info_arr(i) % rank
             call get_dimid_for_dimname(var_info_arr(i) % dimNames(n), var_info_arr(i) % dimIDs(n), var_info_arr(i) % dimSizes(n))
          end do
@@ -614,9 +585,6 @@ contains
 
       ! Write variables
       do i = 1, var_count
-         if (ESMF_InfoIsPresent(bundle_info, key='/NetCDF/FV3/variables/'//trim(variable_names(i))//':'//'do_not_write')) then
-            cycle
-         end if
 #ifdef MPAS_SMIOL_SUPPORT
          retVal = SMIOLf_set_frame(smiol_file, int(frame-1, kind=SMIOL_offset_kind))
 #else

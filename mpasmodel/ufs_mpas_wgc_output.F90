@@ -2173,7 +2173,8 @@ contains
                                       MPAS_POOL_SILENT, MPAS_POOL_CONFIG
       use mpas_pool_routines,  only : mpas_pool_get_next_member, mpas_pool_get_config, mpas_pool_get_error_level, &
                                       mpas_pool_get_field, mpas_pool_get_field_info, mpas_pool_set_error_level, &
-                                      mpas_pool_begin_iteration, mpas_pool_get_dimension,mpas_pool_get_subpool
+                                      mpas_pool_begin_iteration, mpas_pool_get_dimension,mpas_pool_get_subpool, &
+                                      mpas_pool_get_array
       use mpas_stream_manager, only : prewrite_reindex, postwrite_reindex
 
       implicit none
@@ -2253,14 +2254,15 @@ contains
 #endif
       integer, allocatable :: cell_counts(:)
       integer, allocatable :: deBlockList(:,:,:)
+      logical :: indexToCellID_present, indexToVertexID_present, indexToEdgeID_present
       type(ESMF_DistGrid) :: distgridCells, distgridVertices, distgridEdges
-      integer :: nSolve, nGlobal
+      type(MPAS_Pool_type), pointer :: meshPool
+      integer, dimension(:), pointer :: indexToCellID, indexToVertexID, indexToEdgeID
 
       integer, parameter :: max_fields_to_write = 1000
       character(len=64), dimension(max_fields_to_write) :: fields_to_write
       character(len=64) :: var_name
       integer :: n, nfields
-      logical :: indexToCellID_present, indexToVertexID_present, indexToEdgeID_present
 
       rc = 0
 
@@ -2289,74 +2291,15 @@ contains
 
       call prewrite_reindex(allFields, allPackages, stream % field_pool, stream % field_pkg_pool)
 
-      localpet = domain_ptr % dminfo % my_proc_id
-      nprocs = domain_ptr % dminfo % nprocs
-      comm = domain_ptr % dminfo % comm
+      ! use global indices for WGC distgrids
+      call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', meshPool)
+      call mpas_pool_get_array(meshPool, 'indexToCellID', indexToCellID)
+      call mpas_pool_get_array(meshPool, 'indexToVertexID', indexToVertexID)
+      call mpas_pool_get_array(meshPool, 'indexToEdgeID', indexToEdgeID)
 
-      allocate(cell_counts(nprocs))
-      dimCount = 1
-      deCount = nprocs
-      allocate(deBlockList(dimCount, 2, deCount))  ! (dimCount, 2, deCount)
-
-      ! Cells
-      nSolve = nCellsSolve
-      nGlobal = nCellsGlobal
-
-      call MPI_AllGather(nSolve, 1, MPI_INTEGER, cell_counts, 1, MPI_INTEGER, comm, ierr)
-
-      do j = 1, deCount
-         minIndexPTileCells =0
-         do i=1,j-1
-            minIndexPTileCells = minIndexPTileCells + cell_counts(i)
-         end do
-         minIndexPTileCells = minIndexPTileCells + 1
-         maxIndexPTileCells = minIndexPTileCells + cell_counts(j) - 1
-         deBlockList(1,1,j) = minIndexPTileCells
-         deBlockList(1,2,j) = maxIndexPTileCells
-      end do
-
-      distgridCells = ESMF_DistGridCreate(minIndex=[1], maxIndex=[nGlobal], &
-                                          deBlockList=deBlockList, rc=rc); ESMF_ERR(rc)
-
-      ! Vertices
-      nSolve = nVerticesSolve
-      nGlobal = nVerticesGlobal
-
-      call MPI_AllGather(nSolve, 1, MPI_INTEGER, cell_counts, 1, MPI_INTEGER, comm, ierr)
-
-      do j = 1, deCount
-         minIndexPTileCells =0
-         do i=1,j-1
-            minIndexPTileCells = minIndexPTileCells + cell_counts(i)
-         end do
-         minIndexPTileCells = minIndexPTileCells + 1
-         maxIndexPTileCells = minIndexPTileCells + cell_counts(j) - 1
-         deBlockList(1,1,j) = minIndexPTileCells
-         deBlockList(1,2,j) = maxIndexPTileCells
-      end do
-
-      distgridVertices = ESMF_DistGridCreate(minIndex=[1], maxIndex=[nGlobal], &
-                                             deBlockList=deBlockList, rc=rc); ESMF_ERR(rc)
-
-      ! Edges
-      nSolve = nEdgesSolve
-      nGlobal = nEdgesGlobal
-
-      call MPI_AllGather(nSolve, 1, MPI_INTEGER, cell_counts, 1, MPI_INTEGER, comm, ierr)
-
-      do j = 1, deCount
-         minIndexPTileCells =0
-         do i=1,j-1
-            minIndexPTileCells = minIndexPTileCells + cell_counts(i)
-         end do
-         minIndexPTileCells = minIndexPTileCells + 1
-         maxIndexPTileCells = minIndexPTileCells + cell_counts(j) - 1
-         deBlockList(1,1,j) = minIndexPTileCells
-         deBlockList(1,2,j) = maxIndexPTileCells
-      end do
-
-      distgridEdges = ESMF_DistGridCreate(minIndex=[1], maxIndex=[nGlobal], &
-                                          deBlockList=deBlockList, rc=rc); ESMF_ERR(rc)
+      distgridCells    = ESMF_DistGridCreate(arbSeqIndexList=indexToCellID(1:nCellsSolve), rc=rc); ESMF_ERR(rc)
+      distgridVertices = ESMF_DistGridCreate(arbSeqIndexList=indexToVertexID(1:nVerticesSolve), rc=rc); ESMF_ERR(rc)
+      distgridEdges    = ESMF_DistGridCreate(arbSeqIndexList=indexToEdgeID(1:nEdgesSolve), rc=rc); ESMF_ERR(rc)
 
       output_bundle = ESMF_ArrayBundleCreate(name=trim(bundle_name), rc=rc); ESMF_ERR(rc)
 
@@ -2368,9 +2311,6 @@ contains
       numVars = 0
 
       nfields = 0
-      indexToCellID_present = .false.
-      indexToVertexID_present = .false.
-      indexToEdgeID_present = .false.
       call mpas_pool_begin_iteration(stream % field_pool)
       SEARCH_LOOP: do while (mpas_pool_get_next_member(stream % field_pool, itr))
 
@@ -2393,31 +2333,9 @@ contains
             nfields = nfields + 1
 
             fields_to_write(nfields) = trim(itr % memberName)
-
-            if (trim(itr % memberName) == 'indexToCellID')   indexToCellID_present =.true.
-            if (trim(itr % memberName) == 'indexToVertexID') indexToVertexID_present =.true.
-            if (trim(itr % memberName) == 'indexToEdgeID')   indexToEdgeID_present =.true.
          end if
 
       end do SEARCH_LOOP
-
-      ! Add three indexTo....ID fields explicitly because they are needed in write routines
-      ! to specify arrays decomposition
-      if (.not. indexToCellID_present) then
-         nfields = nfields + 1
-         fields_to_write(nfields) = 'indexToCellID'
-      end if
-
-      if (.not. indexToVertexID_present) then
-         nfields = nfields + 1
-         fields_to_write(nfields) = 'indexToVertexID'
-      end if
-
-      if (.not. indexToEdgeID_present) then
-         nfields = nfields + 1
-         fields_to_write(nfields) = 'indexToEdgeID'
-      end if
-
 
       do n = 1, nfields
 
@@ -2946,12 +2864,6 @@ contains
          call ESMF_InfoSet(bundle_info, key='/NetCDF/FV3/variables/'//trim(varName)//'_att_names', values=att_names(1:numAtts), rc=rc); ESMF_ERR(rc)
 
          nullify(att_cursor)
-
-         if ((trim(varName) == 'indexToCellID' .and. .not. indexToCellID_present) .or. &
-            (trim(varName) == 'indexToVertexID' .and. .not. indexToVertexID_present) .or. &
-            (trim(varName) == 'indexToEdgeID' .and. .not. indexToEdgeID_present)) then
-            call ESMF_InfoSet(bundle_info, key='/NetCDF/FV3/variables/'//trim(varName)//':'//'do_not_write', value='true', rc=rc); ESMF_ERR(rc)
-         end if
 
       end subroutine put_variable_attributes
 
